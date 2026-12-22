@@ -1,0 +1,93 @@
+name: Rebuild lists from scratch
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: This wipes and rebuilds both lists. Type "rebuild" to confirm.
+        required: true
+
+permissions: {}
+
+# Shared with update.yml: the two must never run at the same time.
+concurrency:
+  group: movie-lists
+  cancel-in-progress: false
+
+jobs:
+  init:
+    # For the repository owner only, including re-runs.
+    if: >-
+      inputs.confirm == 'rebuild' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      issues: write
+    env:
+      ALERT_FILE: ${{ github.workspace }}/../alert.md
+    steps:
+      # The branch by name, not the triggering commit: a queued run must see what the run
+      # before it pushed.
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Rebuild lists
+        run: python initlists.py
+        env:
+          TMDB_READ_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          TMDB_ACCESS_TOKEN: ${{ secrets.TMDB_ACCESS_TOKEN }}
+
+      # Also after a failure: one list may have succeeded, or a new list id must be kept.
+      - name: Commit changes
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add movie-lists state.json lists.json
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Rebuild movie lists"
+          gh auth setup-git
+          git pull --rebase origin main
+          git push origin HEAD:main
+
+      # Opens an issue assigned to the owner, or comments on the one that is still open.
+      - name: Alert owner
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          WORKFLOW: ${{ github.workflow }}
+          STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ ! -s "$ALERT_FILE" ] && [ "$STATUS" = success ]; then exit 0; fi
+          body="$RUNNER_TEMP/issue.md"
+          {
+            printf '@%s: "%s" finished with status **%s** ([log](%s)).\n\n' \
+              "$OWNER" "$WORKFLOW" "$STATUS" "$RUN_URL"
+            if [ -s "$ALERT_FILE" ]; then head -c 60000 "$ALERT_FILE"; fi
+          } > "$body"
+          gh label create movie-list-alert --force --color d73a4a \
+            --description "Raised by the list workflows"
+          open=$(gh issue list --label movie-list-alert --state open --limit 1 \
+            --json number --jq '.[].number')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file "$body"
+          else
+            gh issue create --title "Movie lists need attention" --label movie-list-alert \
+              --assignee "$OWNER" --body-file "$body"
+          fi
